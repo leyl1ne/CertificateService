@@ -1,0 +1,30 @@
+package certificate
+
+import "errors"
+
+var (
+	ErrCertificateNotFound         = errors.New("certificate not found")
+	ErrCompanyIDIsRequired         = errors.New("company id is required")
+	ErrUploadedByIsRequired        = errors.New("uploaded by is required")
+	ErrInvalidCertificateType      = errors.New("invalid certificate type")
+	ErrCertificateNumberRequired   = errors.New("certificate number is required")
+	ErrCertificateNumberTooLong    = errors.New("certificate number is too long")
+	ErrIssuedByRequired            = errors.New("issued by is required")
+	ErrIssuedByTooLong             = errors.New("issued by is too long")
+	ErrIssuedAtRequired            = errors.New("issued at is required")
+	ErrExpiresAtRequired           = errors.New("expires at is required")
+	ErrInvalidDateRange            = errors.New("expires_at must be after issued_at")
+	ErrFileURLRequired             = errors.New("file_url is required")
+	ErrReasonRequired              = errors.New("reason is required")
+	ErrReasonTooLong               = errors.New("reason is too long")
+	ErrNothingToUpdate             = errors.New("nothing to update")
+	ErrCertificateCannotBeModified = errors.New("certificate cannot be modified in current status")
+	ErrCertificateCannotBeDeleted  = errors.New("certificate cannot be deleted in current status")
+	ErrInvalidStatusTransition     = errors.New("invalid certificate status transition")
+	ErrInvalidVerificationMethod   = errors.New("invalid verification method")
+	ErrVerificationResultRequired  = errors.New("verification result is required for manual verification")
+	ErrInvalidVerificationResult   = errors.New("invalid verification result")
+	ErrLinkTargetRequired          = errors.New("at least one of product_id or category_id must be provided")
+	ErrLinkAlreadyExists           = errors.New("certificate product link already exists")
+	ErrRegistryLookupFailed        = errors.New("external registry lookup failed")
+)
