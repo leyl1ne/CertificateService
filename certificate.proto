@@ -1,0 +1,128 @@
+syntax = "proto3";
+
+package marketplace.certificate.v1;
+
+option go_package = "github.com/marketplace/certificate/proto/v1;certificatev1";
+
+// ============================================================================
+// CertificateService gRPC контракт.
+// Вызывается OrderService (при checkout — VerifyProductCertificates),
+// WarehouseService (при FBO-приёмке — VerifyCertificate),
+// AuditService (для деталей при инциденте).
+// См. grpc_contracts.md.
+// ============================================================================
+
+service CertificateService {
+  // Получить сертификат по ID.
+  rpc GetCertificate(GetCertificateRequest) returns (CertificateResponse);
+
+  // Список сертификатов, привязанных к продукту.
+  rpc GetProductCertificates(GetProductCertificatesRequest)
+      returns (GetProductCertificatesResponse);
+
+  // Проверить, что у всех продуктов заказа есть валидные сертификаты
+  // (status=verified, expires_at > now). Используется OrderService при checkout.
+  rpc VerifyProductCertificates(VerifyProductCertificatesRequest)
+      returns (VerificationResultResponse);
+
+  // Проверить конкретный сертификат. Используется WarehouseService при
+  // FBO-приёмке.
+  rpc VerifyCertificate(VerifyCertificateRequest)
+      returns (VerificationResultResponse);
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+enum CertificateType {
+  CERTIFICATE_TYPE_UNSPECIFIED = 0;
+  CERTIFICATE_TYPE_QUALITY = 1;
+  CERTIFICATE_TYPE_SAFETY = 2;
+  CERTIFICATE_TYPE_ORGANIC = 3;
+  CERTIFICATE_TYPE_VETERINARY = 4;
+}
+
+enum CertificateStatus {
+  CERTIFICATE_STATUS_UNSPECIFIED = 0;
+  CERTIFICATE_STATUS_SELF_DECLARED = 1;
+  CERTIFICATE_STATUS_VERIFIED = 2;
+  CERTIFICATE_STATUS_REJECTED = 3;
+  CERTIFICATE_STATUS_EXPIRED = 4;
+  CERTIFICATE_STATUS_REVOKED = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Certificate
+// ---------------------------------------------------------------------------
+message CertificateResponse {
+  string id = 1;
+  string company_id = 2;
+  CertificateType type = 3;
+  string certificate_number = 4;
+  string issued_by = 5;
+  string issued_at = 6;              // ISO date YYYY-MM-DD
+  string expires_at = 7;
+  CertificateStatus status = 8;
+  string source = 9;                 // 'self_declared' | 'external_registry'
+  string file_url = 10;
+  string file_hash = 11;
+  string verified_by = 12;           // nullable — пустая строка
+  string verified_at = 13;
+  string rejected_reason = 14;
+  string revoked_reason = 15;
+  string uploaded_by = 16;
+  string created_at = 17;
+  string updated_at = 18;
+}
+
+// ---------------------------------------------------------------------------
+// GetCertificate
+// ---------------------------------------------------------------------------
+message GetCertificateRequest {
+  string certificate_id = 1;
+}
+
+// ---------------------------------------------------------------------------
+// GetProductCertificates
+// ---------------------------------------------------------------------------
+message GetProductCertificatesRequest {
+  string product_id = 1;
+}
+
+message GetProductCertificatesResponse {
+  repeated CertificateResponse certificates = 1;
+}
+
+// ---------------------------------------------------------------------------
+// VerifyProductCertificates
+// ---------------------------------------------------------------------------
+message VerifyProductCertificatesRequest {
+  string request_id = 1;            // для идемпотентности
+  repeated string product_ids = 2;
+}
+
+message ProductVerification {
+  string product_id = 1;
+  bool has_valid_certificate = 2;
+  string certificate_id = 3;        // nullable — пустая строка
+  string expires_at = 4;
+  string reason = 5;                // 'no_certificate' | 'expired' | 'revoked' | ...
+}
+
+message VerificationResultResponse {
+  bool all_valid = 1;
+  repeated ProductVerification results = 2;
+}
+
+// ---------------------------------------------------------------------------
+// VerifyCertificate
+// ---------------------------------------------------------------------------
+message VerifyCertificateRequest {
+  string request_id = 1;
+  string certificate_id = 2;
+}
+
+// Возвращаем ту же VerificationResultResponse с одним элементом в results,
+// либо используем спец-сообщение для одного сертификата.
+// Для консистентности — переиспользуем VerificationResultResponse:
+// если all_valid=true → сертификат валиден, results содержит одну запись.

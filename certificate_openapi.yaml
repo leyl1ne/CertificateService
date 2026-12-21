@@ -1,0 +1,495 @@
+openapi: 3.0.3
+
+info:
+  title: Certificate Service API
+  version: 1.0.0
+  description: |
+    Сервис сертификатов безопасности еды. Загрузка PDF + метаданных продавцом,
+    верификация модератором или внешним реестром, контроль срока действия.
+
+    Жизненный цикл сертификата:
+      self_declared → verified | rejected
+      verified      → expired (cron по expires_at)
+      verified      → revoked (модератор)
+
+    Продукты без валидного сертификата нельзя продавать: ProductService
+    консьюмит certificate.expired и снимает товары с продажи.
+
+    Роли:
+      - SELLER  — загрузка, просмотр своих сертификатов.
+      - WAREHOUSE — проверка сертификата при FBO-приёмке (через gRPC).
+      - ADMIN   — верификация, отзыв, управление типами.
+
+servers:
+  - url: /
+    description: API version 1
+
+tags:
+  - name: Certificates
+    description: CRUD сертификатов
+  - name: Verification
+    description: Верификация и отзыв
+  - name: Admin
+    description: Типы сертификатов, настройки реестра
+
+security:
+  - basicAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Health check
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+
+  /certificates:
+    get:
+      tags: [Certificates]
+      summary: Список сертификатов
+      description: |
+        SELLER видит сертификаты своей компании. ADMIN видит все.
+        Поддерживается фильтр по status и типу.
+      operationId: listCertificates
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [self_declared, verified, rejected, expired, revoked]
+        - name: type
+          in: query
+          schema: { type: string, enum: [quality, safety, organic, veterinary] }
+        - name: expiring_in_days
+          in: query
+          description: Только сертификаты, истекающие в течение N дней
+          schema: { type: integer, minimum: 1, maximum: 365 }
+        - $ref: '#/components/parameters/PageQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Сертификаты
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+    post:
+      tags: [Certificates]
+      summary: Загрузить сертификат
+      description: |
+        SELLER создаёт сертификат с метаданными и file_url (PDF уже загружен
+        в S3 через отдельный upload-endpoint). Статус: self_declared.
+        Публикует certificate.uploaded в Kafka.
+      operationId: uploadCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UploadCertificateRequest' }
+      responses:
+        '201':
+          description: Сертификат создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /certificates/{id}:
+    parameters:
+      - $ref: '#/components/parameters/CertificateID'
+    get:
+      tags: [Certificates]
+      summary: Получить сертификат
+      operationId: getCertificate
+      responses:
+        '200':
+          description: Сертификат
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateDetailResponse' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+    patch:
+      tags: [Certificates]
+      summary: Обновить метаданные сертификата
+      description: |
+        SELLER может обновить метаданные (certificate_number, issued_by,
+        dates) ТОЛЬКО если статус=self_declared. После verified — нельзя.
+      operationId: updateCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateCertificateRequest' }
+      responses:
+        '200':
+          description: Обновлено
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+    delete:
+      tags: [Certificates]
+      summary: Удалить сертификат
+      description: Удаление возможно только для self_declared и rejected. Verified нельзя.
+      operationId: deleteCertificate
+      responses:
+        '204': { description: Удалено }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /certificates/{id}/products:
+    parameters:
+      - $ref: '#/components/parameters/CertificateID'
+    post:
+      tags: [Certificates]
+      summary: Привязать сертификат к продукту/категории
+      description: |
+        Добавляет product_id или category_id в coverage сертификата.
+        SELLER может привязывать только к товарам своей компании.
+      operationId: linkCertificateToProduct
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/LinkProductRequest' }
+      responses:
+        '201':
+          description: Привязка создана
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateProductLinkResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  # ---------------------------------------------------------------------------
+  # Верификация
+  # ---------------------------------------------------------------------------
+  /certificates/{id}/verify:
+    parameters:
+      - $ref: '#/components/parameters/CertificateID'
+    post:
+      tags: [Verification]
+      summary: Запустить верификацию
+      description: |
+        ADMIN может запустить верификацию вручную (method=manual) —
+        модератор смотрит PDF и подтверждает/отклоняет.
+        Также endpoint может вызвать registry_lookup — система дёрнет
+        внешний реестр (стаб) и обновит статус.
+        Публикует certificate.verified или certificate.rejected в Kafka.
+      operationId: verifyCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/VerifyCertificateRequest' }
+      responses:
+        '200':
+          description: Результат верификации
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateResponse' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /certificates/{id}/revoke:
+    parameters:
+      - $ref: '#/components/parameters/CertificateID'
+    post:
+      tags: [Verification]
+      summary: Отозвать сертификат (ADMIN)
+      description: |
+        Отзыв сертификата модератором (например, по жалобе или запросу
+        регулятора). Статус: verified → revoked. Публикует certificate.revoked.
+        ProductService консьюмит и деактивирует все привязанные товары.
+      operationId: revokeCertificate
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RevokeCertificateRequest' }
+      responses:
+        '200':
+          description: Сертификат отозван
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateResponse' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /certificates/expiring:
+    get:
+      tags: [Certificates]
+      summary: Сертификаты, истекающие скоро
+      description: Возвращает сертификаты с expires_at < now() + N дней. Для админ-дашборда.
+      operationId: listExpiringCertificates
+      parameters:
+        - name: days
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 365, default: 30 }
+      responses:
+        '200':
+          description: Сертификаты
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateListResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  # ---------------------------------------------------------------------------
+  # Admin — справочники
+  # ---------------------------------------------------------------------------
+  /admin/certificate-types:
+    get:
+      tags: [Admin]
+      summary: Список типов сертификатов
+      operationId: listCertificateTypes
+      responses:
+        '200':
+          description: Типы
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateTypeListResponse' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Admin]
+      summary: Создать тип сертификата (ADMIN)
+      operationId: createCertificateType
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCertificateTypeRequest' }
+      responses:
+        '201':
+          description: Тип создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CertificateTypeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+components:
+  securitySchemes:
+    basicAuth:
+      type: http
+      scheme: basic
+
+  parameters:
+    CertificateID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PageQuery:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, default: 1 }
+    LimitQuery:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+
+  responses:
+    BadRequest:        { description: Некорректный запрос, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+    Unauthorized:      { description: Нет аутентификации, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+    Forbidden:         { description: Недостаточно прав, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+    NotFound:          { description: Не найдено, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+    Conflict:          { description: Конфликт, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+    ValidationError:   { description: Ошибка валидации, content: { application/json: { schema: { $ref: '#/components/schemas/ValidationErrorResponse' } } } }
+    InternalError:     { description: Внутренняя ошибка, content: { application/json: { schema: { $ref: '#/components/schemas/ErrorResponse' } } } }
+
+  schemas:
+    HealthResponse:
+      type: object
+      properties:
+        status:  { type: string, example: ok }
+        service: { type: string, example: CertificateService }
+        version: { type: string, example: 1.0.0 }
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            message: { type: string }
+          required: [message]
+      required: [error]
+
+    ValidationErrorResponse:
+      type: object
+      properties:
+        error: { type: object, properties: { message: { type: string } } }
+        fields: { type: object, additionalProperties: { type: string } }
+      required: [error, fields]
+
+    # ----- Certificate -----
+    UploadCertificateRequest:
+      type: object
+      required: [certificate_type, certificate_number, issued_by, issued_at, expires_at, file_url]
+      properties:
+        certificate_type:    { type: string, enum: [quality, safety, organic, veterinary] }
+        certificate_number:  { type: string, maxLength: 100 }
+        issued_by:           { type: string, maxLength: 255 }
+        issued_at:           { type: string, format: date }
+        expires_at:          { type: string, format: date }
+        file_url:            { type: string, description: S3 URL загруженного PDF }
+        file_hash:           { type: string, nullable: true, description: sha256 PDF }
+
+    UpdateCertificateRequest:
+      type: object
+      properties:
+        certificate_number: { type: string, nullable: true }
+        issued_by:          { type: string, nullable: true }
+        issued_at:          { type: string, format: date, nullable: true }
+        expires_at:         { type: string, format: date, nullable: true }
+        file_url:           { type: string, nullable: true }
+
+    CertificateResponse:
+      type: object
+      required: [id, company_id, certificate_type, certificate_number, issued_by, issued_at, expires_at, status, source, file_url, uploaded_by, created_at]
+      properties:
+        id:                  { type: string, format: uuid }
+        company_id:          { type: string, format: uuid }
+        certificate_type:    { type: string }
+        certificate_number:  { type: string }
+        issued_by:           { type: string }
+        issued_at:           { type: string, format: date }
+        expires_at:          { type: string, format: date }
+        status:              { type: string, enum: [self_declared, verified, rejected, expired, revoked] }
+        source:              { type: string, enum: [self_declared, external_registry] }
+        file_url:            { type: string }
+        file_hash:           { type: string, nullable: true }
+        verified_by:         { type: string, format: uuid, nullable: true }
+        verified_at:         { type: string, format: date-time, nullable: true }
+        rejected_reason:     { type: string, nullable: true }
+        revoked_reason:      { type: string, nullable: true }
+        uploaded_by:         { type: string, format: uuid }
+        created_at:          { type: string, format: date-time }
+        updated_at:          { type: string, format: date-time }
+
+    CertificateDetailResponse:
+      allOf:
+        - $ref: '#/components/schemas/CertificateResponse'
+        - type: object
+          required: [products, verifications]
+          properties:
+            products:
+              type: array
+              items: { $ref: '#/components/schemas/CertificateProductLinkResponse' }
+            verifications:
+              type: array
+              items: { $ref: '#/components/schemas/VerificationEntryResponse' }
+
+    CertificateListResponse:
+      type: object
+      required: [certificates, total, page, limit]
+      properties:
+        certificates:
+          type: array
+          items: { $ref: '#/components/schemas/CertificateResponse' }
+        total: { type: integer }
+        page:  { type: integer }
+        limit: { type: integer }
+
+    LinkProductRequest:
+      type: object
+      properties:
+        product_id:  { type: string, format: uuid, nullable: true }
+        category_id: { type: string, format: uuid, nullable: true }
+      description: Должно быть заполнено хотя бы одно поле.
+
+    CertificateProductLinkResponse:
+      type: object
+      required: [id, certificate_id, created_at]
+      properties:
+        id:             { type: string, format: uuid }
+        certificate_id: { type: string, format: uuid }
+        product_id:     { type: string, format: uuid, nullable: true }
+        category_id:    { type: string, format: uuid, nullable: true }
+        created_at:     { type: string, format: date-time }
+
+    VerificationEntryResponse:
+      type: object
+      required: [id, verification_method, result, at]
+      properties:
+        id:                  { type: string, format: uuid }
+        verification_method: { type: string, enum: [manual, registry_lookup] }
+        verified_by:         { type: string, format: uuid, nullable: true }
+        result:              { type: string, enum: [verified, rejected, error] }
+        details:             { type: string, nullable: true }
+        at:                  { type: string, format: date-time }
+
+    VerifyCertificateRequest:
+      type: object
+      required: [method]
+      properties:
+        method:  { type: string, enum: [manual, registry_lookup] }
+        result:  { type: string, enum: [verified, rejected], description: Для manual — обязателен }
+        details: { type: string, nullable: true }
+
+    RevokeCertificateRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, maxLength: 1000 }
+
+    # ----- Types -----
+    CreateCertificateTypeRequest:
+      type: object
+      required: [code, name]
+      properties:
+        code:        { type: string, enum: [quality, safety, organic, veterinary] }
+        name:        { type: string, maxLength: 100 }
+        description: { type: string, maxLength: 500 }
+
+    CertificateTypeResponse:
+      type: object
+      required: [id, code, name, is_active]
+      properties:
+        id:          { type: string, format: uuid }
+        code:        { type: string }
+        name:        { type: string }
+        description: { type: string, nullable: true }
+        is_active:   { type: boolean }
+
+    CertificateTypeListResponse:
+      type: object
+      required: [types]
+      properties:
+        types:
+          type: array
+          items: { $ref: '#/components/schemas/CertificateTypeResponse' }
