@@ -1,0 +1,54 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: certificate_postgres
+    restart: always
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: certificate
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d certificate"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  certificate-migrator:
+    build:
+      context: .
+      dockerfile: Dockerfile.migrator
+    container_name: certificate_migrator
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DSN: "postgres://postgres:postgres@postgres:5432/certificate?sslmode=disable"
+    restart: "no"
+
+  certificate-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.app
+    container_name: certificate_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      certificate-migrator:
+        condition: service_completed_successfully
+    ports:
+      - "8082:8082"
+      - "9092:9092"
+    environment:
+      POSTGRES_DSN: "postgres://postgres:postgres@postgres:5432/certificate?sslmode=disable"
+      CONFIG_PATH: "/app/configs/example.yaml"
+      SERVER_HTTP_BASICAUTH_ENABLED: "false"
+    restart: always
+
+volumes:
+  postgres_data:
